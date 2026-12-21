@@ -1,0 +1,12 @@
+{
+  "name": "seedscout",
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "start": "node scout.js"
+  },
+  "dependencies": {
+    "pg": "^8.13.1",
+    "rss-parser": "^3.13.0"
+  }
+}
