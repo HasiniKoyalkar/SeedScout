@@ -2,7 +2,7 @@ name: SeedScout Daily Run
 
 on:
   schedule:
-    - cron: '30 7 * * *' # Once daily at ~1:00 PM IST (07:30 UTC)
+    - cron: '23 7 * * *' # Once daily at ~1:00 PM IST (07:30 UTC)
   workflow_dispatch:     # Manual "Run workflow" button anytime
 
 jobs:
