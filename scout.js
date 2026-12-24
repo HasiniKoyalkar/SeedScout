@@ -2,7 +2,9 @@ import pg from 'pg';
 import Parser from 'rss-parser';
 
 const { Pool } = pg;
-const parser = new Parser();
+const parser = new Parser({
+  customFields: { item: ['region', 'category'] }
+});
 
 const pool = new Pool({ connectionString: process.env.DATABASE_URL });
 const GROQ_KEY = process.env.GROQ_API_KEY;
@@ -17,8 +19,32 @@ const STARTUP_KEYWORDS = [
   'api', 'developer', 'automation', 'python', 'typescript', 'agent', 'b2b', 'raises'
 ];
 
-const JOB_TECH_KEYWORDS = ['python', 'javascript', 'typescript', 'node', 'flask', 'fastapi', 'ai', 'llm', 'automation', 'backend', 'full stack', 'full-stack', 'intern', 'junior'];
-const SENIOR_BLOCKLIST = ['senior', 'sr.', 'staff ', 'principal', 'director', 'vp ', 'head of', 'lead ', 'architect', '5+ years', '6+ years', '7+ years', '8+ years', '10+ years'];
+const DEV_TITLE_KEYWORDS = [
+  'engineer', 'developer', 'programmer', 'backend', 'full stack', 'full-stack',
+  'python', 'javascript', 'typescript', 'node', 'flask', 'fastapi',
+  'ai', 'llm', 'ml', 'automation', 'intern', 'software', 'werkstudent', 'working student'
+];
+
+const BLOCK_TITLE_KEYWORDS = [
+  'senior', 'sr.', 'sr ', 'staff ', 'principal', 'director', 'vp ', 'head of',
+  'lead ', 'architect', 'manager', 'account executive', 'account manager',
+  'sales', 'marketing', 'recruiter', 'designer', '5+ years', '6+ years', '7+ years', '8+ years'
+];
+
+function isRelevantJuniorDev(title = '', extraText = '', tags = []) {
+  const t = title.toLowerCase();
+  const tagText = Array.isArray(tags) ? tags.join(' ').toLowerCase() : '';
+  const hasDev = DEV_TITLE_KEYWORDS.some(k => t.includes(k) || tagText.includes(k));
+  const isBlocked = BLOCK_TITLE_KEYWORDS.some(b => t.includes(b) || extraText.toLowerCase().includes(b));
+  return hasDev && !isBlocked;
+}
+
+function isRegionFriendly(geo = '') {
+  const g = geo.toLowerCase().trim();
+  if (!g) return true;
+  if (/usa only|us only|united states only|north america only|latam|latin america|uk only|canada only/.test(g)) return false;
+  return /anywhere|worldwide|global|remote|india|apac|emea|europe|eu/.test(g);
+}
 
 function decodeHtml(str = '') {
   return str
@@ -33,19 +59,15 @@ function decodeHtml(str = '') {
 function extractEmails(text = '') {
   const raw = text.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g) || [];
   return [...new Set(raw)].filter(e =>
-    !e.endsWith('.png') &&
-    !e.endsWith('.jpg') &&
-    !e.endsWith('.example') &&
-    !e.endsWith('.test') &&
-    !e.includes('sentry') &&
-    !e.includes('example.com')
+    !e.endsWith('.png') && !e.endsWith('.jpg') && !e.endsWith('.example') &&
+    !e.endsWith('.test') && !e.includes('sentry') && !e.includes('example.com')
   );
 }
 
-async function fetchText(url, timeoutMs = 8000) {
+async function fetchText(url, timeoutMs = 9000) {
   const res = await fetch(url, {
     signal: AbortSignal.timeout(timeoutMs),
-    headers: { 'User-Agent': 'SeedScoutBot/1.0' }
+    headers: { 'User-Agent': 'SeedScoutBot/1.0 (+https://github.com)' }
   });
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   return await res.text();
@@ -153,7 +175,7 @@ async function runStartupScout() {
       const parsed = await parser.parseString(xml);
       let count = 0;
       for (const item of parsed.items || []) {
-        if (count >= 10) break; // balanced cap per source
+        if (count >= 10) break;
         const title = item.title || '';
         const link = item.link || '';
         const combined = `${title} ${item.contentSnippet || ''}`.toLowerCase();
@@ -254,94 +276,25 @@ Return ONLY valid JSON:
 }
 
 // ==========================================
-// PART B: LIVE REMOTE JOBS & INTERNS -> Jobs
+// PART B: 8 REMOTE JOB SOURCES -> Jobs Tab
 // ==========================================
 async function runJobScout() {
   const candidates = [];
 
-  // 1. Remotive API
-  try {
-    const raw = await fetchText('https://remotive.com/api/remote-jobs?category=software-dev&limit=35');
-    const data = JSON.parse(raw);
-    for (const j of data.jobs || []) {
-      const loc = (j.candidate_required_location || '').toLowerCase();
-      const titleLower = (j.title || '').toLowerCase();
-      const descLower = (j.description || '').toLowerCase();
-      const text = `${titleLower} ${descLower}`;
-
-      const regionOk = !loc || /worldwide|anywhere|global|india|apac|emea|europe/.test(loc);
-      const notUsOnly = !/usa only|us only|north america only|uk only/.test(loc);
-      const techOk = JOB_TECH_KEYWORDS.some(k => text.includes(k));
-      const notSenior = !SENIOR_BLOCKLIST.some(s => titleLower.includes(s));
-
-      if (regionOk && notUsOnly && techOk && notSenior) {
-        candidates.push({
-          job_key: `remotive::${j.id}`,
-          company_name: j.company_name,
-          role_title: j.title,
-          source: 'REMOTIVE',
-          remote_location: j.candidate_required_location || 'Worldwide',
-          salary: j.salary || 'Not listed',
-          apply_link: j.url,
-          raw_text: `${j.title} at ${j.company_name}. Location: ${j.candidate_required_location}. Salary: ${j.salary}. ${j.description.replace(/<[^>]+>/g, ' ').slice(0, 1200)}`
-        });
-      }
-    }
-  } catch (err) {
-    console.error('Remotive failed:', err.message);
-  }
-
-  // 2. Arbeitnow API (EU Remote Tech Jobs)
-  try {
-    const raw = await fetchText('https://www.arbeitnow.com/api/job-board-api');
-    const data = JSON.parse(raw);
-    for (const j of data.data || []) {
-      if (!j.remote) continue;
-      const titleLower = (j.title || '').toLowerCase();
-      const descLower = (j.description || '').toLowerCase();
-      const text = `${titleLower} ${descLower}`;
-      const techOk = JOB_TECH_KEYWORDS.some(k => text.includes(k));
-      const notSenior = !SENIOR_BLOCKLIST.some(s => titleLower.includes(s));
-
-      if (techOk && notSenior) {
-        candidates.push({
-          job_key: `arbeitnow::${j.slug}`,
-          company_name: j.company_name,
-          role_title: j.title,
-          source: 'ARBEITNOW_EU',
-          remote_location: `EU Remote (${j.location || 'Europe'})`,
-          salary: 'Check link',
-          apply_link: j.url,
-          raw_text: `${j.title} at ${j.company_name}. Remote: true (${j.location}). ${j.description.replace(/<[^>]+>/g, ' ').slice(0, 1200)}`
-        });
-      }
-    }
-  } catch (err) {
-    console.error('Arbeitnow failed:', err.message);
-  }
-
-  // 3. Hacker News "Who is hiring?" Latest Thread
+  // 1. HN "Who is hiring?"
   try {
     const searchRaw = await fetchText('https://hn.algolia.com/api/v1/search_by_date?query=%22Ask%20HN%3A%20Who%20is%20hiring%22&tags=story&hitsPerPage=3');
     const searchData = JSON.parse(searchRaw);
     const thread = (searchData.hits || []).find(h => (h.title || '').toLowerCase().startsWith('ask hn: who is hiring'));
-
     if (thread) {
       const threadRaw = await fetchText(`https://hn.algolia.com/api/v1/items/${thread.objectID}`, 12000);
       const threadData = JSON.parse(threadRaw);
-      let hnCount = 0;
-
+      let count = 0;
       for (const comment of threadData.children || []) {
-        if (hnCount >= 12) break;
+        if (count >= 5) break;
         const clean = decodeHtml(comment.text || '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
         const lower = clean.toLowerCase();
-
-        const isRemote = lower.includes('remote');
-        const notUsOnly = !/us only|us-only|onsite only|on-site only|us citizen|must be located in the us/.test(lower);
-        const techOk = JOB_TECH_KEYWORDS.some(k => lower.includes(k));
-        const notSenior = !/senior only|staff engineer|principal engineer/.test(lower);
-
-        if (isRemote && notUsOnly && techOk && notSenior) {
+        if (lower.includes('remote') && isRegionFriendly(lower) && isRelevantJuniorDev(clean.slice(0, 140))) {
           const urls = clean.match(/https?:\/\/[^\s)]+/g) || [];
           const emails = extractEmails(clean);
           candidates.push({
@@ -349,13 +302,13 @@ async function runJobScout() {
             company_name: clean.split('|')[0].slice(0, 60) || 'HN Startup',
             role_title: 'See posting',
             source: 'HN_WHO_IS_HIRING',
-            remote_location: 'Remote (check posting)',
+            remote_location: 'Remote (check)',
             salary: 'Check posting',
             apply_link: urls[0] || `https://news.ycombinator.com/item?id=${comment.id}`,
             prefound_email: emails[0] || '',
             raw_text: clean.slice(0, 1400)
           });
-          hnCount++;
+          count++;
         }
       }
     }
@@ -363,9 +316,196 @@ async function runJobScout() {
     console.error('HN Who is hiring failed:', err.message);
   }
 
-  const trimmed = candidates.slice(0, 15);
-  const newJobs = [];
+  // 2. Himalayas
+  try {
+    const raw = await fetchText('https://himalayas.app/jobs/api?limit=20');
+    const data = JSON.parse(raw);
+    let count = 0;
+    for (const j of data.jobs || []) {
+      if (count >= 5) break;
+      const seniority = Array.isArray(j.seniority) ? j.seniority.join(' ') : '';
+      const locList = Array.isArray(j.locationRestrictions) && j.locationRestrictions.length > 0
+        ? j.locationRestrictions.join(', ')
+        : 'Worldwide';
+      const url = j.applicationLink || j.guid || (j.companySlug ? `https://himalayas.app/companies/${j.companySlug}` : 'https://himalayas.app/jobs');
 
+      if (!isRelevantJuniorDev(j.title, seniority, j.categories || []) || !isRegionFriendly(locList)) continue;
+      const sal = j.minSalary ? `${j.minSalary}-${j.maxSalary || ''} ${j.salaryPeriod || ''}`.trim() : 'Not listed';
+
+      candidates.push({
+        job_key: `himalayas::${j.guid || `${j.companySlug}::${j.title}`}`,
+        company_name: j.companyName || 'Himalayas Startup',
+        role_title: j.title,
+        source: 'HIMALAYAS',
+        remote_location: locList,
+        salary: sal,
+        apply_link: url,
+        raw_text: `${j.title} at ${j.companyName}. Seniority: ${seniority}. Location: ${locList}. Salary: ${sal}. ${(j.excerpt || '').slice(0, 1000)}`
+      });
+      count++;
+    }
+  } catch (err) {
+    console.error('Himalayas failed:', err.message);
+  }
+
+  // 3. Arbeitnow (EU Remote)
+  try {
+    const raw = await fetchText('https://www.arbeitnow.com/api/job-board-api');
+    const data = JSON.parse(raw);
+    let count = 0;
+    for (const j of data.data || []) {
+      if (count >= 5) break;
+      if (!j.remote || !isRelevantJuniorDev(j.title || '')) continue;
+      candidates.push({
+        job_key: `arbeitnow::${j.slug}`,
+        company_name: j.company_name,
+        role_title: j.title,
+        source: 'ARBEITNOW_EU',
+        remote_location: `EU Remote (${j.location || 'Europe'})`,
+        salary: 'Check link',
+        apply_link: j.url,
+        raw_text: `${j.title} at ${j.company_name}. Remote: true (${j.location}). ${(j.description || '').replace(/<[^>]+>/g, ' ').slice(0, 1000)}`
+      });
+      count++;
+    }
+  } catch (err) {
+    console.error('Arbeitnow failed:', err.message);
+  }
+
+  // 4. Remotive
+  try {
+    const raw = await fetchText('https://remotive.com/api/remote-jobs?category=software-dev&limit=30');
+    const data = JSON.parse(raw);
+    let count = 0;
+    for (const j of data.jobs || []) {
+      if (count >= 5) break;
+      if (!isRelevantJuniorDev(j.title || '') || !isRegionFriendly(j.candidate_required_location || '')) continue;
+      candidates.push({
+        job_key: `remotive::${j.id}`,
+        company_name: j.company_name,
+        role_title: j.title,
+        source: 'REMOTIVE',
+        remote_location: j.candidate_required_location || 'Worldwide',
+        salary: j.salary || 'Not listed',
+        apply_link: j.url,
+        raw_text: `${j.title} at ${j.company_name}. Location: ${j.candidate_required_location}. Salary: ${j.salary}. ${(j.description || '').replace(/<[^>]+>/g, ' ').slice(0, 1000)}`
+      });
+      count++;
+    }
+  } catch (err) {
+    console.error('Remotive failed:', err.message);
+  }
+
+  // 5. Jobicy
+  try {
+    const raw = await fetchText('https://jobicy.com/api/v2/remote-jobs?count=20&industry=dev');
+    const data = JSON.parse(raw);
+    let count = 0;
+    for (const j of data.jobs || []) {
+      if (count >= 5) break;
+      if (!isRelevantJuniorDev(j.jobTitle, j.jobLevel || '') || !isRegionFriendly(j.jobGeo || '')) continue;
+      const sal = j.annualSalaryMin ? `${j.annualSalaryMin}-${j.annualSalaryMax || ''} ${j.salaryCurrency || ''}`.trim() : 'Not listed';
+
+      candidates.push({
+        job_key: `jobicy::${j.id}`,
+        company_name: j.companyName || 'Jobicy Company',
+        role_title: j.jobTitle,
+        source: 'JOBICY',
+        remote_location: j.jobGeo || 'Worldwide',
+        salary: sal,
+        apply_link: j.url,
+        raw_text: `${j.jobTitle} at ${j.companyName}. Level: ${j.jobLevel}. Geo: ${j.jobGeo}. Salary: ${sal}. ${decodeHtml(j.jobExcerpt || '').replace(/<[^>]+>/g, ' ').slice(0, 1000)}`
+      });
+      count++;
+    }
+  } catch (err) {
+    console.error('Jobicy failed:', err.message);
+  }
+
+  // 6. We Work Remotely (Programming RSS)
+  try {
+    const xml = await fetchText('https://weworkremotely.com/categories/remote-programming-jobs.rss');
+    const parsed = await parser.parseString(xml);
+    let count = 0;
+    for (const j of (parsed.items || []).slice(0, 25)) {
+      if (count >= 5) break;
+      const reg = j.region || '';
+      if (!isRelevantJuniorDev(j.title || '') || !isRegionFriendly(reg)) continue;
+      const parts = (j.title || '').split(':');
+      const company = parts.length > 1 ? parts[0].trim() : 'WWR Company';
+      const role = parts.length > 1 ? parts.slice(1).join(':').trim() : j.title;
+
+      candidates.push({
+        job_key: `wwr::${j.guid || j.link}`,
+        company_name: company,
+        role_title: role,
+        source: 'WWR',
+        remote_location: reg || 'Anywhere in the World',
+        salary: 'Check link',
+        apply_link: j.link,
+        raw_text: `${role} at ${company}. Region: ${reg}. ${(j.contentSnippet || '').slice(0, 1000)}`
+      });
+      count++;
+    }
+  } catch (err) {
+    console.error('WWR failed:', err.message);
+  }
+
+  // 7. RemoteOK
+  try {
+    const raw = await fetchText('https://remoteok.com/api');
+    const data = JSON.parse(raw);
+    let count = 0;
+    for (const j of (Array.isArray(data) ? data.slice(1, 35) : [])) {
+      if (count >= 5) break;
+      if (!isRelevantJuniorDev(j.position || '', '', j.tags || []) || !isRegionFriendly(j.location || '')) continue;
+      const sal = j.salary_min ? `$${j.salary_min}-$${j.salary_max || ''}` : 'Not listed';
+
+      candidates.push({
+        job_key: `remoteok::${j.id}`,
+        company_name: j.company || 'RemoteOK Company',
+        role_title: j.position,
+        source: 'REMOTEOK',
+        remote_location: j.location || 'Worldwide',
+        salary: sal,
+        apply_link: j.apply_url || j.url,
+        raw_text: `${j.position} at ${j.company}. Tags: ${(j.tags || []).join(', ')}. Location: ${j.location}. Salary: ${sal}. ${(j.description || '').replace(/<[^>]+>/g, ' ').slice(0, 1000)}`
+      });
+      count++;
+    }
+  } catch (err) {
+    console.error('RemoteOK failed:', err.message);
+  }
+
+  // 8. Working Nomads
+  try {
+    const raw = await fetchText('https://www.workingnomads.com/api/exposed_jobs/');
+    const data = JSON.parse(raw);
+    let count = 0;
+    for (const j of (Array.isArray(data) ? data.slice(0, 35) : [])) {
+      if (count >= 5) break;
+      const desc = decodeHtml(j.description || '').replace(/<[^>]+>/g, ' ');
+      if (!isRelevantJuniorDev(j.title || '', desc) || !isRegionFriendly(j.location || '')) continue;
+      if (/lemon\.io|toptal|bairesdev/i.test(desc)) continue;
+
+      candidates.push({
+        job_key: `workingnomads::${j.url}`,
+        company_name: j.company_name || 'Working Nomads',
+        role_title: j.title,
+        source: 'WORKING_NOMADS',
+        remote_location: j.location || 'Remote',
+        salary: 'Check link',
+        apply_link: j.url,
+        raw_text: `${j.title} (${j.company_name || 'Remote'}). Location: ${j.location || 'Remote'}. ${desc.slice(0, 1000)}`
+      });
+      count++;
+    }
+  } catch (err) {
+    console.error('Working Nomads failed:', err.message);
+  }
+
+  const trimmed = candidates.slice(0, 25);
+  const newJobs = [];
   for (const j of trimmed) {
     const res = await pool.query(
       `INSERT INTO seen_jobs (job_key, company_name, role_title, source, apply_link)
@@ -395,8 +535,8 @@ Return ONLY valid JSON:
   "role_title": "clean job title",
   "remote_location": "Worldwide / EU Remote / India / US Remote (check) etc.",
   "salary": "exact salary if listed, else Not listed",
-  "fit_score": integer 1 to 10 (score <= 4 if requires 4+ years experience, US-only residency, or fluent German only; score 7-10 if intern/junior/global remote/startup matching Python/JS/AI),
-  "why_fit": "1 short honest sentence on fit or visa/location note"
+  "fit_score": integer 1 to 10 (score <= 4 if requires 4+ years experience, US-only residency, fluent German only, or non-engineering role; score 7-10 if intern/junior/mid-friendly global remote matching Python/JS/AI),
+  "why_fit": "1 short honest sentence on fit or location requirement"
 }`);
 
       const updated = await pool.query(
