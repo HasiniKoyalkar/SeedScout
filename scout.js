@@ -152,7 +152,7 @@ function tryDecodeGoogleNewsUrl(url) {
     const m = url.match(/\/articles\/([A-Za-z0-9_-]+)/);
     if (!m) return '';
     const decoded = Buffer.from(m[1], 'base64').toString('utf8');
-    const urlMatch = decoded.match(/https?:\/\/[^\s"'<>\\x00-\x1f]+/);
+    const urlMatch = decoded.match(/https?:\/\/[^\s"'<>]+/);
     if (urlMatch && !/news\.google\.com/i.test(urlMatch[0])) return urlMatch[0];
   } catch {}
   return '';
